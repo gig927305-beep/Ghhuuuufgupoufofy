@@ -1,0 +1,638 @@
+# FNF Launcher: весь Android-проект в одном файле.
+# Положи этот файл в репозиторий GitHub по пути .github/workflows/build.yml
+# Через пару минут во вкладке Actions появится готовый APK (артефакт FnfLauncher-apk).
+name: Build FNF Launcher APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Создать файлы проекта
+        run: |
+          mkdir -p proj/src/main/java/me/fnflauncher
+          cat > proj/settings.gradle.kts <<'EOF_SETTINGS'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FnfLauncher"
+          EOF_SETTINGS
+          cat > proj/build.gradle.kts <<'EOF_BUILD'
+          plugins {
+              id("com.android.application") version "8.5.2"
+              id("org.jetbrains.kotlin.android") version "1.9.24"
+          }
+
+          android {
+              namespace = "me.fnflauncher"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "me.fnflauncher"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF_BUILD
+          cat > proj/src/main/AndroidManifest.xml <<'EOF_MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
+              <!-- чтобы видеть и запускать установленные игры -->
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="FNF Launcher"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".InstallReceiver"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF_MANIFEST
+          cat > proj/src/main/java/me/fnflauncher/MainActivity.kt <<'EOF_KOTLIN'
+          package me.fnflauncher
+
+          import android.app.Activity
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageInstaller
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.OpenableColumns
+          import android.provider.Settings
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.InputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Collections
+          import java.util.zip.ZipFile
+
+          /** Откуда берём сборки: GitHub Releases неофициальных Android-портов. Дописывай свои. */
+          private val SOURCES = listOf(
+              "MobilePorting/FNF-PsychEngine-Mobile" to "Psych Mobile",
+              "Psych-Plus-Team/FNF-PlusEngine" to "Plus Engine",
+              "FunkinExtraKeys/FNF-PsychEngine-EK" to "Psych EK"
+          )
+
+          internal class Ver(val name: String, val url: String, val ext: String)
+
+          class MainActivity : Activity() {
+              private val BG = 0xFF0F0820.toInt()
+              private val PANEL = 0xFF1B1133.toInt()
+              private val CARD = 0xFF271A48.toInt()
+              private val ACCENT = 0xFFFF4FA3.toInt()
+              private val PURPLE = 0xFF7A3DFF.toInt()
+              private val TEXT = 0xFFF4EEFF.toInt()
+              private val MUTED = 0xFF9A8BC4.toInt()
+
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var content: LinearLayout
+              private lateinit var status: TextView
+              private lateinit var progress: ProgressBar
+              private lateinit var tabA: Button
+              private lateinit var tabB: Button
+              private var tab = 0
+              private var versions: List<Ver> = emptyList()
+              private var loading = false
+              private var busy = false
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rounded(color: Int, r: Int = 14) = GradientDrawable().apply {
+                  setColor(color)
+                  cornerRadius = dp(r).toFloat()
+              }
+
+              private fun btn(text: String, color: Int, onClick: () -> Unit): Button = Button(this).apply {
+                  this.text = text
+                  setTextColor(TEXT)
+                  isAllCaps = false
+                  textSize = 15f
+                  background = rounded(color)
+                  setPadding(dp(12), dp(12), dp(12), dp(12))
+                  layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                      .apply { setMargins(0, dp(4), 0, dp(4)) }
+                  setOnClickListener { onClick() }
+              }
+
+              private fun label(text: String, size: Float, color: Int): TextView = TextView(this).apply {
+                  this.text = text
+                  textSize = size
+                  setTextColor(color)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(BG)
+                      setPadding(dp(16), dp(28), dp(16), dp(12))
+                  }
+                  root.addView(label("FNF Launcher", 24f, ACCENT).apply { setTypeface(typeface, android.graphics.Typeface.BOLD) })
+                  root.addView(label("Скачай версию, установи и играй: игра запускается как настоящее приложение.", 13f, MUTED).apply {
+                      setPadding(0, dp(2), 0, dp(10))
+                  })
+
+                  val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  tabA = btn("Скачать", ACCENT) { setTab(0) }
+                  tabB = btn("Мои игры", CARD) { setTab(1) }
+                  for (b in listOf(tabA, tabB)) {
+                      b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                          .apply { setMargins(dp(2), 0, dp(2), 0) }
+                      tabs.addView(b)
+                  }
+                  root.addView(tabs)
+
+                  status = label("", 13f, MUTED).apply { setPadding(0, dp(8), 0, dp(4)) }
+                  root.addView(status)
+                  progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      visibility = View.GONE
+                  }
+                  root.addView(progress)
+
+                  content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val scroll = ScrollView(this).apply { addView(content) }
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  root.addView(btn("Добавить APK / XAPK из файла", PURPLE) { pickFile() })
+                  root.addView(btn("Очистить скачанные файлы", CARD) { clearDownloads() })
+                  setContentView(root)
+
+                  render()
+                  refreshVersions()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  // после установки список мог измениться
+                  for (delay in longArrayOf(0, 1500, 4000)) ui.postDelayed({ if (tab == 1) render() }, delay)
+              }
+
+              private fun setTab(i: Int) {
+                  tab = i
+                  tabA.background = rounded(if (i == 0) ACCENT else CARD)
+                  tabB.background = rounded(if (i == 1) ACCENT else CARD)
+                  render()
+              }
+
+              private fun setStatus(s: String, pct: Int = -1) = ui.post {
+                  status.text = s
+                  if (pct in 0..100) {
+                      progress.visibility = View.VISIBLE
+                      progress.progress = pct
+                  } else {
+                      progress.visibility = View.GONE
+                  }
+              }
+
+              // ---------- экраны ----------
+              private fun render() {
+                  content.removeAllViews()
+                  if (tab == 0) renderVersions() else renderLibrary()
+              }
+
+              private fun renderVersions() {
+                  content.addView(TextView(this).apply {
+                      text = "Официальная v0.8.8 (me.funkin.fnf) выходит как Android-приложение, но прямой ссылки " +
+                          "на APK нет. Скачай её файл (XAPK или APK) с зеркала, потом нажми «Добавить APK / XAPK из файла»: " +
+                          "лаунчер сам поставит все части."
+                      textSize = 13f
+                      setTextColor(TEXT)
+                      background = rounded(PANEL)
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                          .apply { setMargins(0, dp(6), 0, dp(6)) }
+                  })
+                  if (loading) {
+                      content.addView(label("Ищу версии на GitHub…", 14f, MUTED))
+                      return
+                  }
+                  if (versions.isEmpty()) {
+                      content.addView(label("Список пуст: нет связи с GitHub. Нажми «Обновить».", 14f, MUTED))
+                  }
+                  content.addView(label("Неофициальные порты мододелов, ставь на свой риск:", 12f, MUTED).apply {
+                      setPadding(0, dp(6), 0, dp(4))
+                  })
+                  for (v in versions) content.addView(btn(v.name, CARD) { download(v) })
+                  content.addView(btn("Обновить список", PURPLE) { refreshVersions() })
+              }
+
+              private fun renderLibrary() {
+                  val lib = Lib.load(this).filter { Lib.installed(this, it.second) }
+                  Lib.save(this, lib)
+                  if (lib.isEmpty()) {
+                      content.addView(label("Пока пусто. Скачай игру или добавь APK из файла.", 14f, MUTED))
+                      return
+                  }
+                  for ((name, pkg) in lib) {
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          background = rounded(PANEL)
+                          setPadding(dp(12), dp(10), dp(12), dp(10))
+                          layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                              .apply { setMargins(0, dp(6), 0, dp(6)) }
+                      }
+                      row.addView(label(name, 16f, TEXT))
+                      row.addView(label(pkg, 11f, MUTED))
+                      val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      val play = btn("ЗАПУСТИТЬ", ACCENT) { launch(pkg) }
+                      val del = btn("Удалить", CARD) {
+                          startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
+                      }
+                      play.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f)
+                          .apply { setMargins(0, dp(4), dp(4), dp(4)) }
+                      del.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                          .apply { setMargins(dp(4), dp(4), 0, dp(4)) }
+                      buttons.addView(play)
+                      buttons.addView(del)
+                      row.addView(buttons)
+                      content.addView(row)
+                  }
+              }
+
+              private fun launch(pkg: String) {
+                  val i = packageManager.getLaunchIntentForPackage(pkg)
+                  if (i == null) toast("Не нашёл установленную игру") else startActivity(i)
+              }
+
+              private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+
+              // ---------- список версий ----------
+              private fun httpGet(url: String): String {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 12000
+                  c.readTimeout = 15000
+                  c.setRequestProperty("User-Agent", "FnfLauncher/1.0")
+                  c.setRequestProperty("Accept", "application/vnd.github+json")
+                  return c.inputStream.bufferedReader().use { it.readText() }
+              }
+
+              private fun refreshVersions() {
+                  if (loading) return
+                  loading = true
+                  render()
+                  Thread {
+                      val out = mutableListOf<Ver>()
+                      for ((repo, label) in SOURCES) {
+                          try {
+                              val rels = JSONArray(httpGet("https://api.github.com/repos/$repo/releases?per_page=15"))
+                              for (i in 0 until rels.length()) {
+                                  val r = rels.getJSONObject(i)
+                                  val assets = r.optJSONArray("assets") ?: continue
+                                  val files = mutableListOf<JSONObject>()
+                                  for (k in 0 until assets.length()) {
+                                      val a = assets.getJSONObject(k)
+                                      val n = a.getString("name").lowercase()
+                                      if (n.endsWith(".apk") || n.endsWith(".xapk") || n.endsWith(".apks")) files.add(a)
+                                  }
+                                  for (a in files) {
+                                      val fn = a.getString("name")
+                                      var nm = "$label ${r.optString("tag_name")}"
+                                      if (files.size > 1) nm += " " + fn.substringBeforeLast('.').take(28)
+                                      out.add(Ver(nm, a.getString("browser_download_url"), fn.substringAfterLast('.').lowercase()))
+                                  }
+                              }
+                          } catch (e: Exception) {
+                              // этот источник не ответил, идём дальше
+                          }
+                      }
+                      ui.post {
+                          versions = out
+                          loading = false
+                          setStatus(if (out.isEmpty()) "Нет связи с GitHub или нет сборок." else "Найдено сборок: ${out.size}")
+                          render()
+                      }
+                  }.start()
+              }
+
+              // ---------- скачивание ----------
+              private fun downloadsDir(): File = File(getExternalFilesDir(null), "apk").apply { mkdirs() }
+
+              private fun download(v: Ver) {
+                  if (busy) return
+                  busy = true
+                  Thread {
+                      try {
+                          val dest = File(downloadsDir(), v.name.replace(Regex("[^A-Za-z0-9._-]"), "_") + "." + v.ext)
+                          setStatus("Скачиваю ${v.name}…", 0)
+                          val c = URL(v.url).openConnection() as HttpURLConnection
+                          c.connectTimeout = 15000
+                          c.readTimeout = 30000
+                          c.setRequestProperty("User-Agent", "FnfLauncher/1.0")
+                          val total = c.contentLengthLong
+                          val part = File(dest.path + ".part")
+                          c.inputStream.use { ins ->
+                              part.outputStream().use { out ->
+                                  val buf = ByteArray(65536)
+                                  var done = 0L
+                                  var n = 0
+                                  var last = 0L
+                                  while (ins.read(buf).also { n = it } > 0) {
+                                      out.write(buf, 0, n)
+                                      done += n
+                                      val now = System.currentTimeMillis()
+                                      if (now - last > 250) {
+                                          last = now
+                                          val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                                          setStatus("Скачиваю ${v.name}: ${done / 1048576} из ${total / 1048576} МБ", pct)
+                                      }
+                                  }
+                              }
+                          }
+                          dest.delete()
+                          part.renameTo(dest)
+                          installFile(dest, v.name)
+                      } catch (e: Exception) {
+                          setStatus("Не скачалось: ${e.message}")
+                          busy = false
+                      }
+                  }.start()
+              }
+
+              private fun clearDownloads() {
+                  var n = 0
+                  downloadsDir().listFiles()?.forEach { if (it.delete()) n++ }
+                  cacheDir.listFiles()?.forEach { it.delete() }
+                  setStatus("Удалено файлов: $n")
+              }
+
+              // ---------- файл с телефона ----------
+              private fun pickFile() {
+                  if (busy) return
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                  }
+                  startActivityForResult(i, 1)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri = data?.data ?: return
+                  if (requestCode != 1 || resultCode != RESULT_OK) return
+                  busy = true
+                  Thread {
+                      try {
+                          var name = "imported.apk"
+                          contentResolver.query(uri, null, null, null, null)?.use { c ->
+                              val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                              if (c.moveToFirst() && i >= 0) name = c.getString(i)
+                          }
+                          val dest = File(downloadsDir(), name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                          setStatus("Копирую файл…", 0)
+                          contentResolver.openInputStream(uri)!!.use { ins -> dest.outputStream().use { ins.copyTo(it) } }
+                          installFile(dest, name.substringBeforeLast('.'))
+                      } catch (e: Exception) {
+                          setStatus("Не получилось открыть файл: ${e.message}")
+                          busy = false
+                      }
+                  }.start()
+              }
+
+              // ---------- установка через системный установщик ----------
+              private fun isSingle(f: File): Boolean =
+                  f.name.lowercase().endsWith(".apk") || try {
+                      ZipFile(f).use { it.getEntry("AndroidManifest.xml") != null }
+                  } catch (e: Exception) {
+                      false
+                  }
+
+              private fun packageOf(f: File, single: Boolean): String? {
+                  if (single) return packageManager.getPackageArchiveInfo(f.absolutePath, 0)?.packageName
+                  try {
+                      ZipFile(f).use { z ->
+                          val m = z.getEntry("manifest.json")
+                          if (m != null) {
+                              val p = JSONObject(z.getInputStream(m).bufferedReader().readText()).optString("package_name")
+                              if (p.isNotEmpty()) return p
+                          }
+                          val apks = Collections.list(z.entries()).filter { it.name.lowercase().endsWith(".apk") }
+                          val base = apks.firstOrNull { it.name.lowercase().contains("base") } ?: apks.firstOrNull()
+                          if (base != null) {
+                              val tmp = File(cacheDir, "probe.apk")
+                              z.getInputStream(base).use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+                              val p = packageManager.getPackageArchiveInfo(tmp.absolutePath, 0)?.packageName
+                              tmp.delete()
+                              return p
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return null
+              }
+
+              private fun writePart(s: PackageInstaller.Session, name: String, input: InputStream, size: Long) {
+                  input.use { ins ->
+                      s.openWrite(name, 0, size).use { out ->
+                          ins.copyTo(out)
+                          s.fsync(out)
+                      }
+                  }
+              }
+
+              private fun installFile(file: File, label: String) {
+                  // право ставить приложения из этого лаунчера выдаётся один раз в настройках
+                  if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                      ui.post {
+                          toast("Разреши лаунчеру ставить приложения, потом нажми снова")
+                          startActivity(
+                              Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                          )
+                      }
+                      busy = false
+                      setStatus("Нужно разрешение на установку приложений.")
+                      return
+                  }
+                  try {
+                      setStatus("Передаю файл установщику Android…")
+                      val single = isSingle(file)
+                      Lib.setPending(this, packageOf(file, single) ?: "", label)
+                      val installer = packageManager.packageInstaller
+                      val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                      val id = installer.createSession(params)
+                      installer.openSession(id).use { s ->
+                          var parts = 0
+                          if (single) {
+                              writePart(s, "base.apk", FileInputStream(file), file.length())
+                              parts = 1
+                          } else {
+                              ZipFile(file).use { z ->
+                                  for (e in Collections.list(z.entries())) {
+                                      if (!e.isDirectory && e.name.lowercase().endsWith(".apk")) {
+                                          writePart(s, e.name.substringAfterLast('/'), z.getInputStream(e), e.size)
+                                          parts++
+                                      }
+                                  }
+                              }
+                          }
+                          if (parts == 0) throw IllegalStateException("в файле нет APK")
+                          val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                              (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                          val pi = PendingIntent.getBroadcast(
+                              this, id,
+                              Intent(this, InstallReceiver::class.java).setAction("me.fnflauncher.INSTALL"),
+                              flags
+                          )
+                          s.commit(pi.intentSender)
+                      }
+                      setStatus("Подтверди установку в окне Android.")
+                  } catch (e: Exception) {
+                      setStatus("Не удалось начать установку: ${e.message}")
+                  } finally {
+                      busy = false
+                  }
+              }
+          }
+
+
+          /** Список установленных через лаунчер игр (название + имя пакета). */
+          object Lib {
+              private fun prefs(c: Context) = c.getSharedPreferences("fnf", Context.MODE_PRIVATE)
+
+              fun load(c: Context): MutableList<Pair<String, String>> {
+                  val out = mutableListOf<Pair<String, String>>()
+                  try {
+                      val a = JSONArray(prefs(c).getString("lib", "[]"))
+                      for (i in 0 until a.length()) {
+                          val o = a.getJSONObject(i)
+                          out.add(o.getString("label") to o.getString("pkg"))
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return out
+              }
+
+              fun save(c: Context, list: List<Pair<String, String>>) {
+                  val a = JSONArray()
+                  for ((label, pkg) in list) a.put(JSONObject().put("label", label).put("pkg", pkg))
+                  prefs(c).edit().putString("lib", a.toString()).apply()
+              }
+
+              fun add(c: Context, label: String, pkg: String) {
+                  val l = load(c)
+                  l.removeAll { it.second == pkg }
+                  l.add(0, label to pkg)
+                  save(c, l)
+              }
+
+              fun installed(c: Context, pkg: String): Boolean = try {
+                  c.packageManager.getPackageInfo(pkg, 0)
+                  true
+              } catch (e: Exception) {
+                  false
+              }
+
+              fun setPending(c: Context, pkg: String, label: String) {
+                  prefs(c).edit().putString("pending_pkg", pkg).putString("pending_label", label).apply()
+              }
+
+              fun pendingPkg(c: Context): String = prefs(c).getString("pending_pkg", "") ?: ""
+              fun pendingLabel(c: Context): String = prefs(c).getString("pending_label", "") ?: ""
+          }
+
+          /** Системный установщик сообщает сюда, чем кончилась установка. */
+          class InstallReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  when (i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)) {
+                      PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                          // Android просит подтвердить установку
+                          @Suppress("DEPRECATION")
+                          val confirm = i.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                          if (confirm != null) {
+                              confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              c.startActivity(confirm)
+                          }
+                      }
+                      PackageInstaller.STATUS_SUCCESS -> {
+                          val pkg = i.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
+                              ?.takeIf { it.isNotEmpty() } ?: Lib.pendingPkg(c)
+                          if (pkg.isNotEmpty()) {
+                              val label = Lib.pendingLabel(c).ifEmpty { pkg }
+                              Lib.add(c, label, pkg)
+                              Toast.makeText(c, "Установлено: $label. Открой вкладку «Мои игры».", Toast.LENGTH_LONG).show()
+                          } else {
+                              Toast.makeText(c, "Установлено. Запусти игру с экрана телефона.", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                      else -> {
+                          val msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "неизвестная ошибка"
+                          Toast.makeText(c, "Не установилось: $msg", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+          }
+          EOF_KOTLIN
+      - name: Собрать APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FnfLauncher-apk
+          path: proj/build/outputs/apk/debug/*.apk
